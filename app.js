@@ -1,7 +1,15 @@
 const COINS = ["BTC", "ETH"];
 const STORAGE_KEY = "tradingPracticeApp.v1";
 const POLL_MS = 8000;
-const SPARK_LEN = 60;
+const RESYNC_EVERY_N_POLLS = 8; // ~64s: full refetch of the active chart to correct any drift
+const MAX_VISIBLE_CANDLES = 70;
+
+const TF_CONFIG = {
+  "15m": { granularity: 900, label: "15分" },
+  "1h": { granularity: 3600, label: "1小時" },
+  "4h": { base: "1h", factor: 4, label: "4小時" },
+  "1d": { granularity: 86400, label: "日線" },
+};
 
 const defaultState = () => ({
   capital: 10000,
@@ -11,14 +19,15 @@ const defaultState = () => ({
   open: null,
   history: [],
   selectedCoin: "BTC",
+  selectedTimeframe: "1h",
   selectedDir: 1,
   selectedRiskPct: 0.01,
 });
 
 let state = load();
 let prices = { BTC: null, ETH: null };
-let priceHistory = { BTC: [], ETH: [] };
-let selectedRMultiple = null;
+let candleCache = { BTC: {}, ETH: {} };
+let pollCount = 0;
 
 function load() {
   try {
@@ -49,6 +58,11 @@ function fmtR(r) {
   return (r >= 0 ? "+" : "") + r.toFixed(2) + "R";
 }
 
+function tfGranularitySec(tfKey) {
+  const cfg = TF_CONFIG[tfKey];
+  return cfg.granularity || TF_CONFIG[cfg.base].granularity * cfg.factor;
+}
+
 async function fetchPrice(coin) {
   const res = await fetch(`https://api.exchange.coinbase.com/products/${coin}-USD/ticker`, { cache: "no-store" });
   if (!res.ok) throw new Error("fetch failed");
@@ -56,16 +70,78 @@ async function fetchPrice(coin) {
   return Number(data.price);
 }
 
+async function fetchCandlesRaw(coin, granularitySec) {
+  const res = await fetch(
+    `https://api.exchange.coinbase.com/products/${coin}-USD/candles?granularity=${granularitySec}`,
+    { cache: "no-store" }
+  );
+  if (!res.ok) throw new Error("candles fetch failed");
+  const raw = await res.json();
+  return raw
+    .map(([t, l, h, o, c]) => ({ t: t * 1000, o, h, l, c }))
+    .sort((a, b) => a.t - b.t);
+}
+
+function aggregateCandles(baseCandles, baseGranularitySec, factor) {
+  const bucketMs = baseGranularitySec * factor * 1000;
+  const buckets = new Map();
+  for (const c of baseCandles) {
+    const b = Math.floor(c.t / bucketMs);
+    if (!buckets.has(b)) buckets.set(b, { t: b * bucketMs, o: c.o, h: c.h, l: c.l, c: c.c });
+    else {
+      const z = buckets.get(b);
+      z.h = Math.max(z.h, c.h);
+      z.l = Math.min(z.l, c.l);
+      z.c = c.c;
+    }
+  }
+  return [...buckets.keys()].sort((a, b) => a - b).map((k) => buckets.get(k));
+}
+
+async function loadCandles(coin, tfKey) {
+  const cfg = TF_CONFIG[tfKey];
+  candleCache[coin] ??= {};
+  try {
+    if (cfg.base) {
+      const base = await fetchCandlesRaw(coin, TF_CONFIG[cfg.base].granularity);
+      candleCache[coin][tfKey] = aggregateCandles(base, TF_CONFIG[cfg.base].granularity, cfg.factor);
+    } else {
+      candleCache[coin][tfKey] = await fetchCandlesRaw(coin, cfg.granularity);
+    }
+  } catch {
+    // 保留舊快取,下次輪詢再試
+  }
+}
+
+function updateLiveCandle(coin, tfKey, price, nowMs) {
+  const arr = candleCache[coin]?.[tfKey];
+  if (!arr || arr.length === 0) return;
+  const bucketMs = tfGranularitySec(tfKey) * 1000;
+  const bucketStart = Math.floor(nowMs / bucketMs) * bucketMs;
+  const last = arr[arr.length - 1];
+  if (last.t === bucketStart) {
+    last.h = Math.max(last.h, price);
+    last.l = Math.min(last.l, price);
+    last.c = price;
+  } else if (bucketStart > last.t) {
+    arr.push({ t: bucketStart, o: price, h: price, l: price, c: price });
+    if (arr.length > 320) arr.shift();
+  }
+}
+
 async function pollPrices() {
+  pollCount++;
   for (const coin of COINS) {
     try {
       const p = await fetchPrice(coin);
       prices[coin] = p;
-      priceHistory[coin].push(p);
-      if (priceHistory[coin].length > SPARK_LEN) priceHistory[coin].shift();
+      updateLiveCandle(coin, state.selectedTimeframe, p, Date.now());
     } catch (e) {
       document.getElementById("priceMeta").textContent = "價格更新失敗,稍後重試";
     }
+  }
+  if (pollCount % RESYNC_EVERY_N_POLLS === 0) {
+    await loadCandles(state.selectedCoin, state.selectedTimeframe);
   }
   checkOpenPosition();
   render();
@@ -162,7 +238,6 @@ function openTrade() {
   save();
   document.getElementById("stopInput").value = "";
   document.getElementById("targetInput").value = "";
-  selectedRMultiple = null;
   render();
 }
 
@@ -180,29 +255,133 @@ function computeStats() {
   return { n, winRate: n ? (wins / n) * 100 : null, netR, maxDd: maxDd * 100 };
 }
 
-function drawSparkline() {
-  const canvas = document.getElementById("sparkline");
+let lastChartLayout = null; // 記錄上次畫圖的座標換算,供十字準星使用
+
+function drawCandleChart() {
+  const canvas = document.getElementById("candleChart");
   const ctx = canvas.getContext("2d");
   const w = canvas.clientWidth || 300;
+  const h = 220;
   canvas.width = w * devicePixelRatio;
-  canvas.height = 60 * devicePixelRatio;
+  canvas.height = h * devicePixelRatio;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.scale(devicePixelRatio, devicePixelRatio);
-  ctx.clearRect(0, 0, w, 60);
-  const data = priceHistory[state.selectedCoin];
-  if (data.length < 2) return;
-  const min = Math.min(...data);
-  const max = Math.max(...data);
-  const range = max - min || 1;
-  const isUp = data[data.length - 1] >= data[0];
-  ctx.strokeStyle = isUp ? "#22c55e" : "#ef4444";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  data.forEach((p, i) => {
-    const x = (i / (SPARK_LEN - 1)) * w;
-    const y = 55 - ((p - min) / range) * 50;
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  ctx.clearRect(0, 0, w, h);
+
+  const all = candleCache[state.selectedCoin]?.[state.selectedTimeframe] || [];
+  const data = all.slice(-MAX_VISIBLE_CANDLES);
+  if (data.length < 2) {
+    lastChartLayout = null;
+    return;
+  }
+
+  const pos = state.open && state.open.coin === state.selectedCoin ? state.open : null;
+  let lo = Math.min(...data.map((d) => d.l));
+  let hi = Math.max(...data.map((d) => d.h));
+  if (pos) {
+    lo = Math.min(lo, pos.stop, pos.target, pos.entry);
+    hi = Math.max(hi, pos.stop, pos.target, pos.entry);
+  }
+  const padTop = 14, padBottom = 6;
+  const range = hi - lo || hi * 0.01 || 1;
+  const priceToY = (p) => padTop + (1 - (p - lo) / range) * (h - padTop - padBottom);
+
+  const step = w / data.length;
+  const bodyW = Math.max(1.5, step * 0.6);
+  const cardBg = getComputedStyle(document.documentElement).getPropertyValue("--card").trim() || "#141a22";
+  const green = getComputedStyle(document.documentElement).getPropertyValue("--green").trim() || "#008300";
+  const red = getComputedStyle(document.documentElement).getPropertyValue("--red").trim() || "#e34948";
+
+  data.forEach((d, i) => {
+    const x = i * step + step / 2;
+    const isUp = d.c >= d.o;
+    const color = isUp ? green : red;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, priceToY(d.h));
+    ctx.lineTo(x, priceToY(d.l));
+    ctx.stroke();
+
+    const yOpen = priceToY(d.o);
+    const yClose = priceToY(d.c);
+    const top = Math.min(yOpen, yClose);
+    const bodyH = Math.max(Math.abs(yClose - yOpen), 1.5);
+    if (isUp) {
+      // 上漲:空心(只有邊框)——次要區分方式,不只靠顏色分辨漲跌
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.4;
+      ctx.fillStyle = cardBg;
+      ctx.fillRect(x - bodyW / 2, top, bodyW, bodyH);
+      ctx.strokeRect(x - bodyW / 2, top, bodyW, bodyH);
+    } else {
+      // 下跌:實心
+      ctx.fillStyle = color;
+      ctx.fillRect(x - bodyW / 2, top, bodyW, bodyH);
+    }
   });
-  ctx.stroke();
+
+  const drawLevelLine = (price, color, label) => {
+    const y = priceToY(price);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = color;
+    ctx.font = "10px -apple-system, sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(label, w - 2, y - 2);
+  };
+
+  if (pos) {
+    drawLevelLine(pos.entry, "#8b97a7", `進場 ${fmtPrice(pos.entry)}`);
+    drawLevelLine(pos.stop, red, `止損 ${fmtPrice(pos.stop)}`);
+    drawLevelLine(pos.target, green, `止盈 ${fmtPrice(pos.target)}`);
+  }
+
+  lastChartLayout = { data, step, priceToY, lo, hi, w, h };
+}
+
+function updateCrosshair(clientX, canvasRect) {
+  const box = document.getElementById("crosshairBox");
+  if (!lastChartLayout) { box.hidden = true; return; }
+  const { data, step } = lastChartLayout;
+  const x = clientX - canvasRect.left;
+  let idx = Math.floor(x / step);
+  idx = Math.max(0, Math.min(data.length - 1, idx));
+  const d = data[idx];
+  if (!d) { box.hidden = true; return; }
+  const date = new Date(d.t);
+  const dateStr = `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  box.hidden = false;
+  box.innerHTML =
+    `${dateStr}<br>開 ${fmtPrice(d.o)}　高 ${fmtPrice(d.h)}<br>低 ${fmtPrice(d.l)}　收 ${fmtPrice(d.c)}`;
+}
+
+function bindChartInteraction() {
+  const canvas = document.getElementById("candleChart");
+  const box = document.getElementById("crosshairBox");
+  const onMove = (clientX) => {
+    const rect = canvas.getBoundingClientRect();
+    updateCrosshair(clientX, rect);
+  };
+  canvas.addEventListener("mousemove", (e) => onMove(e.clientX));
+  canvas.addEventListener("mouseleave", () => { box.hidden = true; });
+  canvas.addEventListener(
+    "touchstart",
+    (e) => { if (e.touches[0]) onMove(e.touches[0].clientX); },
+    { passive: true }
+  );
+  canvas.addEventListener(
+    "touchmove",
+    (e) => { if (e.touches[0]) onMove(e.touches[0].clientX); e.preventDefault(); },
+    { passive: false }
+  );
+  canvas.addEventListener("touchend", () => { box.hidden = true; });
 }
 
 function drawEquityChart() {
@@ -212,6 +391,7 @@ function drawEquityChart() {
   const h = 140;
   canvas.width = w * devicePixelRatio;
   canvas.height = h * devicePixelRatio;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.scale(devicePixelRatio, devicePixelRatio);
   ctx.clearRect(0, 0, w, h);
   const data = state.equityCurve;
@@ -229,8 +409,10 @@ function drawEquityChart() {
   ctx.stroke();
   ctx.setLineDash([]);
 
+  const green = getComputedStyle(document.documentElement).getPropertyValue("--green").trim() || "#008300";
+  const red = getComputedStyle(document.documentElement).getPropertyValue("--red").trim() || "#e34948";
   const isUp = state.equity >= state.capital;
-  ctx.strokeStyle = isUp ? "#22c55e" : "#ef4444";
+  ctx.strokeStyle = isUp ? green : red;
   ctx.lineWidth = 2;
   ctx.beginPath();
   data.forEach((d, i) => {
@@ -245,14 +427,16 @@ function render() {
   const coin = state.selectedCoin;
   const price = prices[coin];
   document.getElementById("priceValue").textContent = price ? fmtPrice(price) : "--";
-  const hist = priceHistory[coin];
+  const candles = candleCache[coin]?.[state.selectedTimeframe] || [];
   const change = document.getElementById("priceChange");
-  if (hist.length >= 2) {
-    const pct = ((hist[hist.length - 1] - hist[0]) / hist[0]) * 100;
+  if (candles.length >= 2) {
+    const visible = candles.slice(-MAX_VISIBLE_CANDLES);
+    const pct = ((visible[visible.length - 1].c - visible[0].o) / visible[0].o) * 100;
     change.textContent = (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%";
     change.className = "price-change " + (pct >= 0 ? "up" : "down");
   }
-  document.getElementById("priceMeta").textContent = `即時報價 · Coinbase · ${coin}-USD · 每${POLL_MS / 1000}秒更新`;
+  document.getElementById("priceMeta").textContent =
+    `即時報價 · Coinbase · ${coin}-USD · ${TF_CONFIG[state.selectedTimeframe].label}K線 · 每${POLL_MS / 1000}秒更新`;
 
   document.getElementById("equityValue").textContent = fmtUsd(state.equity);
   document.getElementById("equitySub").textContent = `起始本金 ${fmtUsd(state.capital)}（${state.equity >= state.capital ? "+" : ""}${(((state.equity - state.capital) / state.capital) * 100).toFixed(1)}%）`;
@@ -274,7 +458,7 @@ function render() {
     if (cur) {
       const curR = pos.dir === 1 ? (cur - pos.entry) / pos.rDist : (pos.entry - cur) / pos.rDist;
       document.getElementById("posR").textContent = fmtR(curR);
-      document.getElementById("posR").style.color = curR >= 0 ? "#22c55e" : "#ef4444";
+      document.getElementById("posR").style.color = curR >= 0 ? "var(--green)" : "var(--red)";
       document.getElementById("posDollar").textContent = fmtUsd(curR * pos.riskDollar);
     }
   } else {
@@ -309,17 +493,32 @@ function render() {
       .join("");
   }
 
-  drawSparkline();
+  drawCandleChart();
   drawEquityChart();
 }
 
 function bindEvents() {
-  document.getElementById("coinTabs").addEventListener("click", (e) => {
+  document.getElementById("coinTabs").addEventListener("click", async (e) => {
     const btn = e.target.closest(".coin-tab");
     if (!btn) return;
     state.selectedCoin = btn.dataset.coin;
     document.querySelectorAll(".coin-tab").forEach((b) => b.classList.toggle("active", b === btn));
     save();
+    if (!candleCache[state.selectedCoin]?.[state.selectedTimeframe]) {
+      await loadCandles(state.selectedCoin, state.selectedTimeframe);
+    }
+    render();
+  });
+
+  document.getElementById("tfTabs").addEventListener("click", async (e) => {
+    const btn = e.target.closest(".tf-tab");
+    if (!btn) return;
+    state.selectedTimeframe = btn.dataset.tf;
+    document.querySelectorAll(".tf-tab").forEach((b) => b.classList.toggle("active", b === btn));
+    save();
+    if (!candleCache[state.selectedCoin]?.[state.selectedTimeframe]) {
+      await loadCandles(state.selectedCoin, state.selectedTimeframe);
+    }
     render();
   });
 
@@ -371,16 +570,18 @@ function bindEvents() {
     save();
     render();
   });
+
+  bindChartInteraction();
 }
 
 async function init() {
-  document.querySelector(`.coin-tab[data-coin="${state.selectedCoin}"]`)?.classList.add("active");
   document.querySelectorAll(".coin-tab").forEach((b) => b.classList.toggle("active", b.dataset.coin === state.selectedCoin));
+  document.querySelectorAll(".tf-tab").forEach((b) => b.classList.toggle("active", b.dataset.tf === state.selectedTimeframe));
   document.querySelectorAll(".dir-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.dir) === state.selectedDir));
   document.querySelectorAll("#riskOptions button").forEach((b) => b.classList.toggle("active", Number(b.dataset.risk) === state.selectedRiskPct));
 
   bindEvents();
-  await pollPrices();
+  await Promise.all([pollPrices(), loadCandles(state.selectedCoin, state.selectedTimeframe)]);
   render();
   setInterval(pollPrices, POLL_MS);
 

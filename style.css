@@ -6,8 +6,8 @@
   --border: #232b36;
   --text: #e8edf3;
   --text-dim: #8b97a7;
-  --green: #22c55e;
-  --red: #ef4444;
+  --green: #008300;
+  --red: #e66767;
   --accent: #3b82f6;
 }
 
@@ -18,6 +18,8 @@
     --border: #e2e6ec;
     --text: #16202c;
     --text-dim: #667085;
+    --green: #008300;
+    --red: #e34948;
   }
 }
 
@@ -88,7 +90,24 @@ html, body {
 .price-change.up { color: var(--green); }
 .price-change.down { color: var(--red); }
 
-#sparkline { width: 100%; display: block; }
+.tf-tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+.tf-tab {
+  flex: 1; padding: 6px 4px; border-radius: 8px; border: 1px solid var(--border);
+  background: transparent; color: var(--text-dim); font-weight: 600; font-size: 12px;
+}
+.tf-tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+.chart-wrap { position: relative; }
+#candleChart { width: 100%; display: block; touch-action: none; }
+.chart-crosshair-box {
+  position: absolute; top: 4px; left: 4px; padding: 6px 8px; border-radius: 8px;
+  background: rgba(0,0,0,0.65); color: #fff; font-size: 11px; line-height: 1.5;
+  pointer-events: none; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+@media (prefers-color-scheme: light) {
+  .chart-crosshair-box { background: rgba(20,26,34,0.85); }
+}
+
 .price-meta { font-size: 11px; color: var(--text-dim); margin-top: 6px; }
 
 .pos-row { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }

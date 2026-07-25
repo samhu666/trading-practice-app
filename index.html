@@ -32,7 +32,16 @@
       <span class="price-value" id="priceValue">--</span>
       <span class="price-change" id="priceChange"></span>
     </div>
-    <canvas id="sparkline" height="60"></canvas>
+    <div class="tf-tabs" id="tfTabs">
+      <button class="tf-tab" data-tf="15m">15分</button>
+      <button class="tf-tab active" data-tf="1h">1小時</button>
+      <button class="tf-tab" data-tf="4h">4小時</button>
+      <button class="tf-tab" data-tf="1d">日線</button>
+    </div>
+    <div class="chart-wrap">
+      <canvas id="candleChart" height="220"></canvas>
+      <div class="chart-crosshair-box" id="crosshairBox" hidden></div>
+    </div>
     <div class="price-meta" id="priceMeta">連線中...</div>
   </section>
 
