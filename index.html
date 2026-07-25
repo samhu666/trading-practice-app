@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#0b0f14" />
+<title>交易練功房</title>
+<link rel="manifest" href="manifest.json" />
+<link rel="apple-touch-icon" href="icon.svg" />
+<link rel="icon" href="icon.svg" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<div id="app">
+
+  <header class="topbar">
+    <h1>交易練功房</h1>
+    <div class="equity-chip">
+      <span class="equity-value" id="equityValue">$10,000</span>
+      <span class="equity-sub" id="equitySub">起始本金 $10,000</span>
+    </div>
+  </header>
+
+  <section class="card price-card">
+    <div class="coin-tabs" id="coinTabs">
+      <button class="coin-tab active" data-coin="BTC">BTC</button>
+      <button class="coin-tab" data-coin="ETH">ETH</button>
+    </div>
+    <div class="price-display">
+      <span class="price-value" id="priceValue">--</span>
+      <span class="price-change" id="priceChange"></span>
+    </div>
+    <canvas id="sparkline" height="60"></canvas>
+    <div class="price-meta" id="priceMeta">連線中...</div>
+  </section>
+
+  <section class="card" id="openPositionCard" hidden>
+    <h2>目前部位</h2>
+    <div class="pos-row">
+      <span class="pos-dir" id="posDir">多</span>
+      <span class="pos-coin" id="posCoin">BTC</span>
+    </div>
+    <div class="pos-grid">
+      <div><label>進場價</label><span id="posEntry">--</span></div>
+      <div><label>止損價</label><span id="posStop">--</span></div>
+      <div><label>止盈價</label><span id="posTarget">--</span></div>
+      <div><label>風險金額</label><span id="posRiskDollar">--</span></div>
+    </div>
+    <div class="pos-pnl">
+      <span id="posR">+0.00R</span>
+      <span id="posDollar">$0</span>
+    </div>
+    <button class="btn btn-danger" id="closeNowBtn">手動平倉</button>
+  </section>
+
+  <section class="card" id="orderCard">
+    <h2>開新倉（練功用，紙上模擬）</h2>
+    <div class="dir-toggle">
+      <button class="dir-btn dir-long active" data-dir="1">做多</button>
+      <button class="dir-btn dir-short" data-dir="-1">做空</button>
+    </div>
+    <div class="field">
+      <label>風險 %（虧損時損失本金的幾%）</label>
+      <div class="risk-options" id="riskOptions">
+        <button data-risk="0.005">0.5%</button>
+        <button data-risk="0.01" class="active">1%</button>
+        <button data-risk="0.02">2%</button>
+      </div>
+    </div>
+    <div class="field">
+      <label>止損價</label>
+      <input type="number" id="stopInput" inputmode="decimal" placeholder="輸入止損價格" />
+    </div>
+    <div class="field">
+      <label>止盈價</label>
+      <input type="number" id="targetInput" inputmode="decimal" placeholder="輸入止盈價格" />
+      <div class="r-shortcuts" id="rShortcuts">
+        <button data-r="1">1R</button>
+        <button data-r="1.5">1.5R</button>
+        <button data-r="2">2R</button>
+        <button data-r="3">3R</button>
+      </div>
+    </div>
+    <div class="field calc-preview" id="calcPreview">設定止損後會自動算出部位大小</div>
+    <button class="btn btn-primary" id="openTradeBtn">送出模擬單</button>
+  </section>
+
+  <section class="card">
+    <h2>統計</h2>
+    <div class="stats-grid" id="statsGrid">
+      <div><label>交易筆數</label><span id="statCount">0</span></div>
+      <div><label>勝率</label><span id="statWinRate">--</span></div>
+      <div><label>累積淨R</label><span id="statNetR">0.0R</span></div>
+      <div><label>最大回撤</label><span id="statDrawdown">0.0%</span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>權益曲線</h2>
+    <canvas id="equityChart" height="140"></canvas>
+  </section>
+
+  <section class="card">
+    <h2>交易紀錄</h2>
+    <div id="historyList" class="history-list"><div class="empty">還沒有任何交易</div></div>
+    <button class="btn btn-ghost" id="resetBtn">重置全部資料</button>
+  </section>
+
+</div>
+<script src="app.js"></script>
+</body>
+</html>
