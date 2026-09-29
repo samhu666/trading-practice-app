@@ -1,5 +1,13 @@
 const COINS = ["BTC", "ETH"];
 const STORAGE_KEY = "tradingPracticeApp.v1";
+
+// 2026-09-29:三個會讓練習成績比實戰好看的問題,一次修掉。
+// ① 手續費:原本完全沒算。停損設得越窄影響越大——以 0.1% 單邊、0.5% 停損距離為例,
+//    來回手續費約佔 0.4R,原本顯示 0。現在每筆都扣,歷史紀錄同時保留 grossR 與 netR。
+// ② App 關著時不檢查停損:原本只在開著時每 8 秒比一次現價,關掉期間價格穿過停損又回來,
+//    那筆虧損永遠不會被記錄(練習成績因此虛高)。現在回來時用 K 線高低點補檢查。
+// ③ 跳空:原本一律以停損價成交。實際跳空穿過時會用更差的價格成交,現在用該根 K 棒的開盤價。
+const FEE_RATE = 0.001; // 單邊 0.1%(一般交易所吃單費率);進出各收一次
 const POLL_MS = 8000;
 const RESYNC_EVERY_N_POLLS = 8; // ~64s: full refetch of the active chart to correct any drift
 const MAX_VISIBLE_CANDLES = 70;
@@ -143,6 +151,7 @@ async function pollPrices() {
   if (pollCount % RESYNC_EVERY_N_POLLS === 0) {
     await loadCandles(state.selectedCoin, state.selectedTimeframe);
   }
+  await reconcileOpenPosition(); // 先補檢查關閉期間的觸價,再用現價判斷
   checkOpenPosition();
   render();
 }
@@ -156,19 +165,67 @@ function checkOpenPosition() {
   const hitTarget = pos.dir === 1 ? p >= pos.target : p <= pos.target;
   if (hitStop) closePosition(pos.stop, "stop");
   else if (hitTarget) closePosition(pos.target, "target");
+  else pos.lastCheckMs = Date.now(); // 只有「確認還沒觸價」才推進檢查時點
 }
 
-function closePosition(exitPrice, reason) {
+// ② + ③:用 K 線高低點補檢查 App 關閉/背景期間有沒有觸價。
+// 同一根 K 棒同時觸及停損與止盈時,無法知道先後,一律當成停損(保守,寧可高估虧損)。
+// 跳空:停損用 min(stop, open)(做多)——開盤已在停損之下就以開盤價成交,不是停損價。
+function pickGranularity(gapMs) {
+  const h = gapMs / 3600000;
+  if (h <= 70) return 900; // 15分 × 300 根 ≈ 75 小時
+  if (h <= 290) return 3600; // 1小時 × 300 根
+  return 21600; // 6小時 × 300 根 ≈ 75 天
+}
+
+async function reconcileOpenPosition() {
   const pos = state.open;
   if (!pos) return;
-  const netR = pos.dir === 1 ? (exitPrice - pos.entry) / pos.rDist : (pos.entry - exitPrice) / pos.rDist;
+  const since = pos.lastCheckMs || pos.openedAt;
+  const gap = Date.now() - since;
+  if (gap < POLL_MS * 2) return; // 一直開著就不用補
+  let candles;
+  try {
+    candles = await fetchCandlesRaw(pos.coin, pickGranularity(gap));
+  } catch {
+    return; // 抓不到就下次再說,不要亂平倉
+  }
+  const bars = candles.filter((c) => c.t + pickGranularity(gap) * 1000 > since && c.t >= pos.openedAt);
+  for (const b of bars) {
+    const hitStop = pos.dir === 1 ? b.l <= pos.stop : b.h >= pos.stop;
+    const hitTarget = pos.dir === 1 ? b.h >= pos.target : b.l <= pos.target;
+    if (hitStop) {
+      const fill = pos.dir === 1 ? Math.min(pos.stop, b.o) : Math.max(pos.stop, b.o);
+      closePosition(fill, fill === pos.stop ? "stop(補檢查)" : "stop(跳空,補檢查)", b.t);
+      return;
+    }
+    if (hitTarget) {
+      const fill = pos.dir === 1 ? Math.max(pos.target, b.o) : Math.min(pos.target, b.o);
+      closePosition(fill, "target(補檢查)", b.t);
+      return;
+    }
+  }
+  pos.lastCheckMs = Date.now();
+  save();
+}
+
+function closePosition(exitPrice, reason, closedAtMs) {
+  const pos = state.open;
+  if (!pos) return;
+  const grossR = pos.dir === 1 ? (exitPrice - pos.entry) / pos.rDist : (pos.entry - exitPrice) / pos.rDist;
+  // ①:進出各一次手續費,換算成 R(部位大小 units 在開倉時算好)
+  const units = pos.units ?? pos.riskDollar / pos.rDist; // 舊紀錄沒存 units,回推
+  const feeDollar = units * (pos.entry + exitPrice) * FEE_RATE;
+  const feeR = feeDollar / pos.riskDollar;
+  const netR = grossR - feeR;
   const pnlDollar = netR * pos.riskDollar;
   state.equity += pnlDollar;
   state.equityPeak = Math.max(state.equityPeak, state.equity);
-  state.equityCurve.push({ t: Date.now(), equity: state.equity });
+  const t = closedAtMs || Date.now();
+  state.equityCurve.push({ t, equity: state.equity });
   state.history.unshift({
     coin: pos.coin, dir: pos.dir, entry: pos.entry, exit: exitPrice,
-    netR, pnlDollar, reason, closedAt: Date.now(),
+    grossR, feeR, netR, pnlDollar, reason, closedAt: t,
   });
   state.open = null;
   save();
@@ -204,18 +261,21 @@ function computeOrderPreview() {
   }
   const riskDollar = state.equity * state.selectedRiskPct;
   const units = riskDollar / rDist;
+  // 手續費換算成 R:停損距離越窄,同樣的費率吃掉越多 R
+  const feeR = (units * price * 2 * FEE_RATE) / riskDollar;
   let targetInfo = "";
   if (target > 0) {
     const targetDist = dir === 1 ? target - price : price - target;
     const rMultiple = targetDist / rDist;
-    targetInfo = ` ｜ 止盈距離約 ${rMultiple.toFixed(2)}R`;
+    targetInfo = ` ｜ 止盈距離約 ${rMultiple.toFixed(2)}R（扣費後約 ${(rMultiple - feeR).toFixed(2)}R）`;
     if ((dir === 1 && target <= price) || (dir === -1 && target >= price)) {
       targetInfo = "　⚠️止盈價方向不對";
     }
   }
   preview.innerHTML =
     `進場價約 ${fmtPrice(price)}｜風險距離 ${rDist.toFixed(rDist < 1 ? 4 : 2)}｜` +
-    `風險金額 ${fmtUsd(riskDollar)}（權益 ${(state.selectedRiskPct * 100).toFixed(1)}%）｜部位 ${units.toFixed(4)} ${coin}${targetInfo}`;
+    `風險金額 ${fmtUsd(riskDollar)}（權益 ${(state.selectedRiskPct * 100).toFixed(1)}%）｜部位 ${units.toFixed(4)} ${coin}` +
+    `｜來回手續費約 ${feeR.toFixed(2)}R（停損打到實際約 −${(1 + feeR).toFixed(2)}R）${targetInfo}`;
   btn.disabled = false;
 }
 
@@ -232,8 +292,10 @@ function openTrade() {
 
   state.open = {
     coin, dir, entry: price, stop, rDist, riskDollar,
+    units: riskDollar / rDist,
     target: target || (dir === 1 ? price + rDist : price - rDist),
     openedAt: Date.now(),
+    lastCheckMs: Date.now(),
   };
   save();
   document.getElementById("stopInput").value = "";
