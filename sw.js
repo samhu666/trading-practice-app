@@ -1,4 +1,4 @@
-const CACHE = "practice-app-v2";
+const CACHE = "practice-app-v3"; // 2026-09-29 手續費+停損補檢查:改版務必進版號,否則已安裝的 PWA 會繼續用舊 app.js
 const ASSETS = ["./", "./index.html", "./style.css", "./app.js", "./manifest.json", "./icon.svg"];
 
 self.addEventListener("install", (e) => {
